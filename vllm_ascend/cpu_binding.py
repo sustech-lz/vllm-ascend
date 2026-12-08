@@ -5,6 +5,9 @@ import platform
 import shutil
 import subprocess
 from collections import defaultdict
+from collections.abc import Collection
+from pathlib import Path
+from time import monotonic
 
 import psutil
 import regex as re
@@ -26,6 +29,8 @@ ASCEND_RT_VISIBLE_DEVICES = os.getenv("ASCEND_RT_VISIBLE_DEVICES")
 
 TOPO_AFFINITY_MODE = CPUBindingMode.TOPO_AFFINITY.value
 GLOBAL_SLICE_MODE = CPUBindingMode.GLOBAL_SLICE.value
+IRQ_CPUS_PER_NPU = 2
+ENCODER_CORE_SHARE = 6 / 19  # Six of the 19 usable SMT groups in a 40-CPU slice.
 
 
 def is_arm_cpu() -> bool:
@@ -201,6 +206,30 @@ class DeviceInfo:
         return affinity
 
 
+def split_ed_cpu_pool(cpu_pool: list[int]) -> tuple[list[int], list[int]]:
+    """Divide a global slice between Decode and Encoder using whole physical cores."""
+    remaining = set(cpu_pool[IRQ_CPUS_PER_NPU:])
+    worker_cpus = remaining.copy()
+    groups: list[list[int]] = []
+    for cpu in sorted(worker_cpus):
+        if cpu not in remaining:
+            continue
+        topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
+        siblings = sorted(set(DeviceInfo.expand_cpu_list(topology.read_text().strip())))
+        if cpu not in siblings or not remaining.issuperset(siblings):
+            raise RuntimeError(f"CPU {cpu} siblings {siblings} cross an IRQ reservation or NPU CPU slice.")
+        groups.append(siblings)
+        remaining.difference_update(siblings)
+
+    encoder_groups = round(len(groups) * ENCODER_CORE_SHARE)
+    split = len(groups) - encoder_groups
+    decode = sorted(cpu for group in groups[:split] for cpu in group)
+    encode = sorted(cpu for group in groups[split:] for cpu in group)
+    if min(len(decode), len(encode)) < MIN_CPUS_PER_NPU_WITHOUT_IRQ:
+        raise RuntimeError(f"Shared E/D binding needs at least three worker CPUs per role; got D={decode}, E={encode}.")
+    return decode, encode
+
+
 class CpuAlloc:
     def __init__(self, rank_id: int, npu_id: int):
         self.rank_id = rank_id
@@ -213,6 +242,7 @@ class CpuAlloc:
         self.assign_acl: dict[int, list[int]] = {}
         self.assign_rel: dict[int, list[int]] = {}
         self.uvb_cpu_pool: list[int] = []
+        self._last_release_probe = float("-inf")
 
     @staticmethod
     def cpu_to_mask(cpu: int) -> str:
@@ -589,11 +619,22 @@ class CpuAlloc:
         # Keep only visible NPUs in the final binding pool. Non-visible NPUs are used only to avoid overlap.
         self.npu_cpu_pool = {npu: final[npu] for npu in self.device_info.running_npu_list}
 
-    def allocate(self) -> None:
+    def allocate(self, *, shared_npu_ids: Collection[int] = (), encoder_only: bool = False) -> None:
+        if shared_npu_ids and (self._binding_mode() != GLOBAL_SLICE_MODE or not self._reserve_irq_cpus()):
+            raise RuntimeError("Shared E/D CPU binding requires global-slice binding with IRQ reservations.")
         if self._uses_cluster_cpu_topology():
             self._allocate_ascend_950_roles()
             return
         self._allocate_default_roles()
+        for npu in self.npu_cpu_pool.keys() & shared_npu_ids:
+            decode, encode = split_ed_cpu_pool(self.npu_cpu_pool[npu])
+            role_cpus = encode if encoder_only else decode
+            # Retain the full slice in npu_cpu_pool for IRQ binding and NUMA placement.
+            self.assign_main[npu] = role_cpus[:-2]
+            self.assign_acl[npu] = role_cpus[-2:-1]
+            self.assign_rel[npu] = role_cpus[-1:]
+            if npu == self.current_npu:
+                logger.info("[cpu_bind_ed] npu=%s role=%s D=%s E=%s", npu, "E" if encoder_only else "D", decode, encode)
 
     def _allocate_ascend_950_roles(self) -> None:
         self.assign_main = {npu: cpu_pool for npu, cpu_pool in self.npu_cpu_pool.items()}
@@ -685,6 +726,26 @@ class CpuAlloc:
             self.bind(thread_id, self.assign_acl[self.current_npu], False)
         for thread_id in threads_map.get(main_pid, {}).get("release_thread", []):
             self.bind(thread_id, self.assign_rel[self.current_npu], False)
+
+    def bind_late_release_threads(self) -> bool:
+        """Pin release threads created after an encoder's startup warmup."""
+        now = monotonic()
+        if now - self._last_release_probe < 1:
+            return False
+        self._last_release_probe = now
+        cpus = set(self.assign_rel[self.current_npu])
+        bound = False
+        for thread in Path("/proc/self/task").iterdir():
+            try:
+                if not (thread / "comm").read_text().strip().startswith("release_thread"):
+                    continue
+                tid = int(thread.name)
+                os.sched_setaffinity(tid, cpus)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            logger.info("[cpu_bind_ed] late release thread %s pinned to %s", tid, sorted(cpus))
+            bound = True
+        return bound
 
     def bind_ascend_950_threads(self) -> None:
         main_pid = str(psutil.Process().pid)
@@ -782,10 +843,17 @@ class CpuAlloc:
         with open(f"/proc/irq/{cq_irq}/smp_affinity", "w") as f:
             f.write(self.cpu_to_mask(cq_cpu))
 
-    def run_all(self, *, migrate_memory: bool = True) -> None:
+    def run_all(
+        self, *, migrate_memory: bool = True, shared_npu_ids: Collection[int] = (), encoder_only: bool = False
+    ) -> None:
         if not self.build_cpu_pools():
+            if shared_npu_ids:
+                raise RuntimeError("Could not build CPU pools for shared E/D binding.")
             return
-        self.allocate()
+        if shared_npu_ids:
+            self.allocate(shared_npu_ids=shared_npu_ids, encoder_only=encoder_only)
+        else:
+            self.allocate()
         self.print_plan()
         self.bind_threads()
         if migrate_memory:
@@ -795,9 +863,44 @@ class CpuAlloc:
         self.bind_npu_irq()
 
 
-def bind_cpus(rank_id: int, npu_id: int, *, migrate_memory: bool = True) -> None:
+def ed_frontend_cpu_mask(shared_npu_ids: list[int], *, encoder_only: bool) -> list[int]:
+    """Plan a frontend mask after engine workers have inherited the full affinity."""
+    if not shared_npu_ids or (encoder_only and len(shared_npu_ids) != 1):
+        raise ValueError("An E frontend requires one shared NPU; a D frontend requires at least one.")
+    binder = CpuAlloc(0, npu_id=shared_npu_ids[0])
+    if binder._binding_mode() != GLOBAL_SLICE_MODE or not binder._reserve_irq_cpus():
+        raise RuntimeError("Shared E/D frontend binding requires global-slice binding with IRQ reservations.")
+    binder.build_global_slice_cpu_pool()
+    if not binder.npu_cpu_pool.keys() >= set(shared_npu_ids):
+        raise RuntimeError(f"Could not resolve CPU slices for shared NPUs {shared_npu_ids}.")
+    excluded = set()
+    for npu in shared_npu_ids:
+        pool = binder.npu_cpu_pool[npu]
+        decode, encode = split_ed_cpu_pool(pool)
+        if encoder_only:
+            return encode[:-2]  # Let the E worker keep its dedicated ACL and release CPUs.
+        excluded.update(pool[:IRQ_CPUS_PER_NPU] + decode[-2:] + encode)
+    return sorted(set(binder.device_info.allowed_cpus) - excluded)
+
+
+def bind_cpus(
+    rank_id: int,
+    npu_id: int,
+    *,
+    migrate_memory: bool = True,
+    shared_npu_ids: Collection[int] = (),
+    encoder_only: bool = False,
+) -> CpuAlloc | None:
     if not is_arm_cpu():
+        if shared_npu_ids:
+            raise RuntimeError("Shared E/D CPU binding requires an ARM host.")
         logger.info("CPU binding skipped: non-ARM CPU detected.")
         return
     binder = CpuAlloc(rank_id, npu_id=npu_id)
-    binder.run_all(migrate_memory=migrate_memory)
+    if shared_npu_ids:
+        binder.run_all(migrate_memory=migrate_memory, shared_npu_ids=shared_npu_ids, encoder_only=encoder_only)
+        if encoder_only and npu_id in shared_npu_ids:
+            return binder
+    else:
+        binder.run_all(migrate_memory=migrate_memory)
+    return None

@@ -1009,6 +1009,9 @@ class NPUWorker(GPUWorker):
             profiler.step()
 
         output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
+        if (ed_binder := getattr(self, "_ed_cpu_binder", None)) is not None and forward_pass:
+            if ed_binder.bind_late_release_threads():
+                self._ed_cpu_binder = None
         if self.model_runner.is_pooling_model and output is None:
             output = self.model_runner.pool()  # type: ignore
         if isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput, NoneType)):
@@ -1178,15 +1181,28 @@ class NPUWorker(GPUWorker):
         # Keep thread affinity after warmup and capture. Engram HOST_UVA tables
         # are already registered here; process-wide migration must not revisit
         # their pinned backing, which may also be shared across NUMA nodes.
-        if get_ascend_config().enable_cpu_binding:
+        ascend_config = get_ascend_config()
+        shared_npu_ids = ascend_config.cpu_binding_shared_npus
+        if shared_npu_ids and not ascend_config.enable_cpu_binding:
+            raise ValueError("cpu_binding_shared_npus requires enable_cpu_binding.")
+        if ascend_config.enable_cpu_binding:
             engram_config = getattr(self.vllm_config, "engram_config", None)
+            binding_options = {}
+            if shared_npu_ids:
+                kv_config = self.vllm_config.kv_transfer_config
+                if not self.vllm_config.is_mm_encoder_only and not (kv_config and kv_config.is_kv_consumer):
+                    raise ValueError("cpu_binding_shared_npus applies to Encoder-only and KV-consumer workers.")
+                binding_options = dict(shared_npu_ids=shared_npu_ids, encoder_only=self.vllm_config.is_mm_encoder_only)
             try:
-                bind_cpus(
+                self._ed_cpu_binder = bind_cpus(
                     self.local_rank,
                     npu_id=current_platform.device_id_to_physical_device_id(self.local_rank),
                     migrate_memory=not (engram_config is not None and engram_config.cpu_offload),
+                    **binding_options,
                 )
             except Exception as e:
+                if shared_npu_ids:
+                    raise
                 logger.warning("Bind cpus failed in rank%s: %s Skip binding cpu.", self.local_rank, e)
 
         # Reset the seed to ensure that the random state is not affected by

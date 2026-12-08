@@ -1819,7 +1819,7 @@ class TestNPUWorker(TestBase):
         mock_set_random_seed,
     ):
         """Test compile_or_warm_up_model method - eager mode"""
-        mock_ascend_config = MagicMock()
+        mock_ascend_config = MagicMock(cpu_binding_shared_npus=[])
         mock_ascend_config.ascend_compilation_config = MagicMock()
         mock_ascend_config.ascend_compilation_config.enable_npugraph_ex = False
         mock_ascend_config.enable_cpu_binding = False
@@ -1884,7 +1884,7 @@ class TestNPUWorker(TestBase):
         mock_set_random_seed,
     ):
         """Test compile_or_warm_up_model method - with graph capture enabled"""
-        mock_ascend_config = MagicMock()
+        mock_ascend_config = MagicMock(cpu_binding_shared_npus=[])
         mock_ascend_config.ascend_compilation_config = MagicMock()
         mock_ascend_config.ascend_compilation_config.enable_npugraph_ex = False
         mock_ascend_config.enable_cpu_binding = False
@@ -1956,6 +1956,7 @@ class TestNPUWorker(TestBase):
             patch("vllm_ascend.worker.worker.torch.npu.memory_allocated", return_value=0),
         ):
             mock_get_ascend_config.return_value.enable_cpu_binding = False
+            mock_get_ascend_config.return_value.cpu_binding_shared_npus = []
             mock_get_hardware_profile.return_value.supports.return_value = False
 
             worker = NPUWorker()

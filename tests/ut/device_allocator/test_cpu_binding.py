@@ -16,11 +16,12 @@
 import subprocess
 import unittest
 from collections import defaultdict
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, mock_open, patch
 
 import vllm_ascend.cpu_binding as cpu_binding_module
-from vllm_ascend.cpu_binding import CpuAlloc, DeviceInfo, bind_cpus, is_arm_cpu
+from vllm_ascend.cpu_binding import CpuAlloc, DeviceInfo, bind_cpus, is_arm_cpu, split_ed_cpu_pool
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.utils import AscendDeviceType
 
@@ -43,7 +44,70 @@ def make_cpu_alloc(rank_id=0):
     cpu_alloc.assign_acl = {}
     cpu_alloc.assign_rel = {}
     cpu_alloc.uvb_cpu_pool = []
+    cpu_alloc._last_release_probe = float("-inf")
     return cpu_alloc
+
+
+class TestSharedEDCpuBinding(unittest.TestCase):
+    def test_40_cpu_slice_keeps_nonadjacent_smt_siblings_together(self):
+        # IRQ CPUs are a complete pair. The remaining SMT pairs are nonadjacent.
+        pairs = [(0, 1), *[(cpu, cpu + 19) for cpu in range(2, 21)]]
+        siblings = {cpu: f"{a},{b}" for a, b in pairs for cpu in (a, b)}
+        with patch("vllm_ascend.cpu_binding.Path.read_text", autospec=True) as read:
+            read.side_effect = lambda path: siblings[int(path.parents[1].name[3:])]
+            decode, encode = map(set, split_ed_cpu_pool(list(range(40))))
+
+        self.assertEqual((len(decode), len(encode)), (26, 12))
+        self.assertEqual(decode | encode, set(range(2, 40)))
+        self.assertTrue(decode.isdisjoint(encode))
+        for a, b in pairs[1:]:
+            self.assertEqual(a in decode, b in decode)
+
+    @patch("vllm_ascend.cpu_binding.CpuAlloc._reserve_irq_cpus", return_value=True)
+    @patch("vllm_ascend.cpu_binding.CpuAlloc._uses_cluster_cpu_topology", return_value=False)
+    @patch("vllm_ascend.cpu_binding.CpuAlloc._binding_mode", return_value="global_slice")
+    def test_20_cpu_slice_keeps_other_dies_and_irq_pool_unchanged(self, *_mocks):
+        decode, encode = make_cpu_alloc(), make_cpu_alloc()
+        decode.npu_cpu_pool = {8: list(range(160, 180)), 9: list(range(180, 200))}
+        encode.npu_cpu_pool = {8: list(range(160, 180))}
+        with patch("vllm_ascend.cpu_binding.Path.read_text", autospec=True) as read:
+            read.side_effect = lambda path: path.parents[1].name[3:]
+            decode.allocate(shared_npu_ids=[8])
+            encode.allocate(shared_npu_ids=[8], encoder_only=True)
+
+        self.assertEqual(decode.npu_cpu_pool[8][:2], [160, 161])
+        self.assertEqual(decode.assign_main[8], list(range(162, 172)))
+        self.assertEqual((decode.assign_acl[8], decode.assign_rel[8]), ([172], [173]))
+        self.assertEqual(encode.assign_main[8], list(range(174, 178)))
+        self.assertEqual((encode.assign_acl[8], encode.assign_rel[8]), ([178], [179]))
+        self.assertEqual(decode.assign_main[9], list(range(182, 198)))
+        self.assertEqual((decode.assign_acl[9], decode.assign_rel[9]), ([198], [199]))
+
+    def test_rejects_smt_sibling_shared_with_irq(self):
+        with (
+            patch("vllm_ascend.cpu_binding.Path.read_text", return_value="0,2"),
+            self.assertRaisesRegex(RuntimeError, "cross an IRQ reservation"),
+        ):
+            split_ed_cpu_pool(list(range(40)))
+
+    @patch("vllm_ascend.cpu_binding.os.sched_setaffinity", create=True)
+    @patch("vllm_ascend.cpu_binding.monotonic", side_effect=[1, 1.5, 2])
+    @patch("vllm_ascend.cpu_binding.Path.iterdir", autospec=True)
+    @patch("vllm_ascend.cpu_binding.Path.read_text", autospec=True)
+    def test_late_encoder_release_thread_uses_reserved_cpu(self, read, iterdir, _monotonic, setaffinity):
+        binder = make_cpu_alloc()
+        binder.assign_rel[0] = [179]
+        iterdir.return_value = [Path("/proc/self/task/11")]
+        read.return_value = "acl_thread\n"
+        self.assertFalse(binder.bind_late_release_threads())
+        setaffinity.assert_not_called()
+
+        iterdir.return_value.append(Path("/proc/self/task/12"))
+        read.side_effect = ["acl_thread\n", "release_thread\n"]
+        self.assertFalse(binder.bind_late_release_threads())
+        setaffinity.assert_not_called()
+        self.assertTrue(binder.bind_late_release_threads())
+        setaffinity.assert_called_once_with(12, {179})
 
 
 class TestDeviceInfo(unittest.TestCase):
